@@ -485,18 +485,15 @@ class LibreLocationPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     }
 
     private fun handleStopTracking(result: Result) {
-        if (locationManagerWrapper?.isTracking != true) {
-            Log.d(TAG, "stopTracking called but not tracking — no-op")
-            result.success(null)
-            return
-        }
-        locationManagerWrapper?.stopTracking()
-        motionDetector?.stop()
-
+        // A service from an earlier engine can still be running even when
+        // this engine's wrapper has never started. Stop persistent tracking
+        // first so a cold-start cleanup or repeated stop cannot leave it alive.
+        TrackingConfig.setTrackingEnabled(context, false)
         val serviceIntent = Intent(context, LocationService::class.java)
         context.stopService(serviceIntent)
 
-        TrackingConfig.setTrackingEnabled(context, false)
+        locationManagerWrapper?.stopTracking()
+        motionDetector?.stop()
         currentConfig = null
 
         // Enforce retention on stop
