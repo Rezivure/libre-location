@@ -1,5 +1,6 @@
 ## Unreleased
 
+* **iOS: a permission request always gets an answer.** When the app already had While Using access, `requestPermission()` and `requestAlwaysPermission()` asked iOS for Always and waited for a delegate callback. iOS shows that prompt at most once and sends no callback when it skips it, or when the user keeps While Using, so the call never returned. The request now settles with the current permission once the prompt closes, or after one second when no prompt appears. A newer request also answers one that is still waiting.
 * **Android: no crash when the service starts without the UI.** When the location service starts in a fresh process (after a reboot, an app update or the process being killed), the headless dispatcher now loads the Flutter library before looking up the callback. Before, the lookup threw `UnsatisfiedLinkError`, the process crashed on every restart and tracking stayed off until the app was opened.
 
 ## 0.4.3
