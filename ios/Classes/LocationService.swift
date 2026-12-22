@@ -108,6 +108,15 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
     private var oneShotMaxAge: TimeInterval = 0
 
     private var permissionCallback: ((Int) -> Void)?
+    /// Set while a "Change to Always Allow" request waits for an answer.
+    private var alwaysEscalation: AlwaysEscalation?
+
+    /// Seconds to wait for the Always prompt to appear before settling the
+    /// request with the current status. iOS shows that prompt at most once.
+    static let alwaysPromptGraceSeconds: TimeInterval = 1.0
+    /// Seconds to wait after the prompt closes for the delegate to report a
+    /// change. Keeping "While Using" reports no change at all.
+    static let alwaysPromptSettleSeconds: TimeInterval = 0.5
 
     private var config = LocationServiceConfig()
 
@@ -415,35 +424,91 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
     }
 
     func requestPermission(callback: @escaping (Int) -> Void) {
-        permissionCallback = callback
-
-        let status = permissionInt()
-        if status == 0 {
-            // Not determined — request WhenInUse first, then Always
-            locationManager.requestWhenInUseAuthorization()
-        } else if status == 2 {
-            // WhenInUse granted — escalate to Always
-            locationManager.requestAlwaysAuthorization()
-        } else {
-            callback(status)
-        }
+        startPermissionRequest(callback: callback)
     }
 
     func requestAlwaysPermission(callback: @escaping (Int) -> Void) {
+        startPermissionRequest(callback: callback)
+    }
+
+    /// Asks for WhenInUse, then Always. Every call gets exactly one answer.
+    private func startPermissionRequest(callback: @escaping (Int) -> Void) {
+        // A newer request replaces an unanswered one; answer the old caller too.
+        completePermissionRequest(permissionInt())
+
         let status = permissionInt()
-        if status == 0 {
-            // Not determined — request WhenInUse first, then Always will follow
+        switch status {
+        case 0:
+            // Not determined: ask for WhenInUse first. The delegate escalates.
             permissionCallback = callback
             locationManager.requestWhenInUseAuthorization()
-        } else if status == 2 {
-            // WhenInUse granted — escalate to Always
+        case 2:
             permissionCallback = callback
-            locationManager.requestAlwaysAuthorization()
-        } else {
-            // Already always (3) or denied (1) — can't re-ask, return current
+            escalateToAlways()
+        default:
+            // Always (3) or denied (1): nothing to ask.
             callback(status)
         }
     }
+
+    /// Requests Always and makes sure the pending request is answered.
+    ///
+    /// iOS sends no delegate callback when it skips the Always prompt (it shows
+    /// it at most once per install) or when the user keeps "While Using". In
+    /// both cases the status stays WhenInUse, so the request is settled from
+    /// the app's active state instead of waiting for the delegate forever.
+    private func escalateToAlways() {
+        cancelAlwaysEscalation()
+        let escalation = AlwaysEscalation()
+        alwaysEscalation = escalation
+
+        let center = NotificationCenter.default
+        escalation.observers.append(center.addObserver(
+            forName: UIApplication.willResignActiveNotification, object: nil, queue: .main
+        ) { [weak escalation] _ in
+            // The prompt is on screen; wait for it to close.
+            escalation?.promptShown = true
+            escalation?.fallback?.cancel()
+        })
+        escalation.observers.append(center.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self, weak escalation] _ in
+            guard let self = self, let escalation = escalation, escalation.promptShown else { return }
+            self.scheduleAlwaysFallback(after: Self.alwaysPromptSettleSeconds)
+        })
+
+        locationManager.requestAlwaysAuthorization()
+        scheduleAlwaysFallback(after: Self.alwaysPromptGraceSeconds)
+    }
+
+    private func scheduleAlwaysFallback(after delay: TimeInterval) {
+        guard let escalation = alwaysEscalation else { return }
+        escalation.fallback?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.completePermissionRequest(self.permissionInt())
+        }
+        escalation.fallback = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func cancelAlwaysEscalation() {
+        guard let escalation = alwaysEscalation else { return }
+        escalation.fallback?.cancel()
+        escalation.observers.forEach { NotificationCenter.default.removeObserver($0) }
+        alwaysEscalation = nil
+    }
+
+    /// Answers the pending request once and clears it.
+    private func completePermissionRequest(_ status: Int) {
+        cancelAlwaysEscalation()
+        guard let callback = permissionCallback else { return }
+        permissionCallback = nil
+        callback(status)
+    }
+
+    /// Exposed for tests: whether a request is waiting for an answer.
+    var hasPendingPermissionRequest: Bool { permissionCallback != nil }
 
     // MARK: - Temporary Full Accuracy (iOS 14+)
 
@@ -613,13 +678,14 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
         let perm = permissionInt()
 
         // Handle permission callback
-        if let cb = permissionCallback {
-            if perm == 2 {
+        if permissionCallback != nil {
+            if perm == 0 {
+                // Still not determined: the WhenInUse prompt has not been answered.
+            } else if perm == 2 && alwaysEscalation == nil {
                 // Got WhenInUse, escalate to Always
-                locationManager.requestAlwaysAuthorization()
+                escalateToAlways()
             } else {
-                cb(perm)
-                permissionCallback = nil
+                completePermissionRequest(perm)
             }
         }
 
@@ -1192,4 +1258,11 @@ final class KalmanFilter {
         lastTimestamp = 0
         lastAccuracy = nil
     }
+}
+
+/// State for one "Change to Always Allow" request.
+private final class AlwaysEscalation {
+    var promptShown = false
+    var fallback: DispatchWorkItem?
+    var observers: [NSObjectProtocol] = []
 }

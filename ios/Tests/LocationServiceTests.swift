@@ -316,3 +316,38 @@ final class GeofenceDistanceTests: XCTestCase {
         XCTAssertGreaterThan(distance, 100) // ~1.1km away
     }
 }
+
+// MARK: - Permission request Tests
+
+final class PermissionRequestTests: XCTestCase {
+
+    /// Each request must be answered exactly once, so the Dart call can never
+    /// wait forever (a method channel result also must not be sent twice).
+    func testEveryRequestIsAnsweredExactlyOnce() {
+        let service = LocationService(onPosition: { _ in })
+        var firstAnswers = 0
+        var secondAnswers = 0
+
+        service.requestPermission { _ in firstAnswers += 1 }
+        service.requestPermission { _ in secondAnswers += 1 }
+
+        XCTAssertEqual(firstAnswers, 1, "A newer request must answer the one it replaces")
+
+        if service.hasPendingPermissionRequest && service.checkPermission() == 2 {
+            // Always escalation with no prompt on screen: the fallback settles it.
+            let settled = expectation(description: "escalation settled")
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + LocationService.alwaysPromptGraceSeconds + 0.5
+            ) { settled.fulfill() }
+            wait(for: [settled], timeout: 5)
+        }
+
+        if service.hasPendingPermissionRequest {
+            // Only a WhenInUse prompt that is still open may stay pending.
+            XCTAssertEqual(service.checkPermission(), 0)
+            XCTAssertEqual(secondAnswers, 0)
+        } else {
+            XCTAssertEqual(secondAnswers, 1)
+        }
+    }
+}
